@@ -7,10 +7,10 @@
 #define BUZZER_PIN    GPIO_NUM_1
 
 
-void buzzer_init(void);
-void buzzer_on(void);
-void buzzer_off(void);
-void buzzer_beep(uint32_t duration_ms);
+void InitializeBuzzer(void);
+void TurnBuzzerOn(void);
+void TurnBuzzerOff(void);
+void BeepBuzzer(uint32_t u32DurationMs);
 
 #endif /* BUZZER_H_ */
 

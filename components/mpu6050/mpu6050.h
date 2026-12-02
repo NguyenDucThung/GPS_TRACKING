@@ -12,7 +12,7 @@
 #define I2C_MASTER_FREQ_HZ    400000
 #define MPU6050_ADDR          0x68
 
-// --- ĐỊNH NGHĨA THANH GHI ---
+// register definitions
 #define MPU6050_PWR_MGMT_1    0x6B
 #define MPU6050_ACCEL_XOUT_H  0x3B
 #define MPU6050_INT_STATUS    0x3A
@@ -25,18 +25,18 @@
 
 /**
  * @brief 
- * @return ESP_OK nếu thành công
+ * @return ESP_OK on success
  */
-esp_err_t mpu6050_init(void);
+esp_err_t InitializeMpu6050(void);
 
 /**
- * @brief Đọc dữ liệu từ cảm biến và tính toán góc nghiêng Pitch
- * @param pitch Biến con trỏ để lưu giá trị góc tính được
- * @return ESP_OK nếu đọc thành công
+ * @brief read sensor data and calculate the pitch angle
+ * @param pitch pointer for the calculated angle
+ * @return ESP_OK on success
  */
-esp_err_t mpu6050_get_pitch(float *pitch);
+esp_err_t GetMpu6050Pitch(float *pflPitch);
 
 /**
- * @brief Đọc xóa cờ ngắt trên thanh ghi 0x3A 
+ * @brief clear the interrupt flag in register 0x3A
  */
-void mpu6050_clear_interrupt(void);
+void ClearMpu6050Interrupt(void);

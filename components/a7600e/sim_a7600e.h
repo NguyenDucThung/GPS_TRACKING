@@ -9,18 +9,18 @@
 #define SIM_UART_NUM UART_NUM_1
 #define SIM_TX_PIN GPIO_NUM_4  // ESP TX -> SIM RX
 #define SIM_RX_PIN GPIO_NUM_5  // ESP RX -> SIM TX
-#define SIM_PWR_PIN GPIO_NUM_3 // Chân điều khiển nguồn PWRKEY 
+#define SIM_PWR_PIN GPIO_NUM_3 // pin that controls the PWRKEY input
 #define BUF_SIZE 1024
 
 #define FIREBASE_URL "https://gps-tracking-a01d3-default-rtdb.asia-southeast1.firebasedatabase.app/vehicle.json?x-http-method-override=PATCH"
 
-// --- NGUYÊN MẪU CÁC HÀM ---
-void sim_a7600e_power_on(void);
-void sim_a7600e_init(void);
-esp_err_t sim_send_cmd(const char *cmd, const char *expected_resp, uint32_t timeout_ms);
-esp_err_t sim_make_call(const char *phone_number);
-void sim_hang_up(void);
-esp_err_t sim_send_to_firebase(const char *json_payload);
+// function declarations
+void PowerOnSimA7600E(void);
+void InitializeSimA7600E(void);
+esp_err_t SendSimCommand(const char *pszCommand, const char *pszExpectedResponse, uint32_t u32TimeoutMs);
+esp_err_t MakeSimCall(const char *pszPhoneNumber);
+void HangUpSimCall(void);
+esp_err_t SendSimDataToFirebase(const char *pszJsonPayload);
 
 
 #endif /* SIM_A7600E_H_ */

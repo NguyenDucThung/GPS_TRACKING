@@ -16,7 +16,7 @@
 #define SIM_UART_NUM UART_NUM_1 
 #define DEFAULT_OWNER_PHONE "xxxxxxxxxx"
 #define DEFAULT_RELATIVE_PHONE "xxxxxxxxxx"
-#define SIM_SLEEP_PIN 3 // Chân điều khiển PWR SIM
+#define SIM_SLEEP_PIN 3 // pin that controls the SIM PWR pin
 
 
 #include "mpu6050.h"
@@ -26,7 +26,7 @@
 #include "buzzer.h"
 #include "relay.h"
 
-static const char *TAG = "MAIN_SYSTEM";
+static const char *s_pszTag = "MAIN_SYSTEM";
 
 typedef enum
 {
@@ -37,131 +37,131 @@ typedef enum
     STATE_ALARM
 } system_state_t;
 
-// Biến trạng thái toàn cục
-static system_state_t g_system_state = STATE_SLEEPING;
+// global system state
+static system_state_t s_eSystemState = STATE_SLEEPING;
 
-SemaphoreHandle_t xStateMutex;
-SemaphoreHandle_t xSimMutex;
+SemaphoreHandle_t g_hStateMutex;
+SemaphoreHandle_t g_hSimMutex;
 
-SemaphoreHandle_t xWakeSemaphore;
-SemaphoreHandle_t xAuthSemaphore;
-SemaphoreHandle_t xCallSemaphore;
-SemaphoreHandle_t xRemoteWakeSemaphore;
-SemaphoreHandle_t xSleepAgainSemaphore;
-SemaphoreHandle_t xFirebaseDoneSemaphore;
-
-
-static char g_owner_phone[16] = DEFAULT_OWNER_PHONE;       // SĐT Chủ xe 
-static char g_relative_phone[16] = DEFAULT_RELATIVE_PHONE; // SĐT Người thân 
+SemaphoreHandle_t g_hWakeSemaphore;
+SemaphoreHandle_t g_hAuthSemaphore;
+SemaphoreHandle_t g_hCallSemaphore;
+SemaphoreHandle_t g_hRemoteWakeSemaphore;
+SemaphoreHandle_t g_hSleepAgainSemaphore;
+SemaphoreHandle_t g_hFirebaseDoneSemaphore;
 
 
-static double g_last_saved_lat = 0.0;
-static double g_last_saved_lng = 0.0;
-
-// Khai báo các Task
-void mpu_monitor_task(void *pvParameters);
-void central_control_task(void *pvParameters);
-void sim_gps_network_task(void *pvParameters);
-void ble_auth_task(void *pvParameters);
-void remote_find_task(void *pvParameters);
-void fall_detect_task(void *pvParameters);
+static char s_szOwnerPhone[16] = DEFAULT_OWNER_PHONE;       // owner's phone number
+static char s_szRelativePhone[16] = DEFAULT_RELATIVE_PHONE; // relative's phone number
 
 
-// HÀM QUẢN LÝ BỘ NHỚ FLASH NVS 
-void save_phones_to_nvs(const char *owner, const char *relative)
+static double s_dbLastSavedLatitude = 0.0;
+static double s_dbLastSavedLongitude = 0.0;
+
+// task declarations
+void MonitorMpuTask(void *pvTaskParameters);
+void ControlSystemTask(void *pvTaskParameters);
+void RunSimGpsNetworkTask(void *pvTaskParameters);
+void AuthenticateBleTask(void *pvTaskParameters);
+void FindVehicleRemotelyTask(void *pvTaskParameters);
+void DetectFallTask(void *pvTaskParameters);
+
+
+// save phone numbers to NVS flash
+void SavePhoneNumbersToNvs(const char *pszOwnerPhone, const char *pszRelativePhone)
 {
-    nvs_handle_t my_handle;
-    if (nvs_open("storage", NVS_READWRITE, &my_handle) == ESP_OK)
+    nvs_handle_t hNvs;
+    if (nvs_open("storage", NVS_READWRITE, &hNvs) == ESP_OK)
     {
-        nvs_set_str(my_handle, "own_phone", owner);
-        nvs_set_str(my_handle, "rel_phone", relative);
-        nvs_commit(my_handle);
-        nvs_close(my_handle);
-        ESP_LOGI(TAG, "Đã lưu SĐT vào Flash: Chủ xe=%s | Người thân=%s", owner, relative);
+        nvs_set_str(hNvs, "own_phone", pszOwnerPhone);
+        nvs_set_str(hNvs, "rel_phone", pszRelativePhone);
+        nvs_commit(hNvs);
+        nvs_close(hNvs);
+        ESP_LOGI(s_pszTag, "Đã lưu SĐT vào Flash: Chủ xe=%s | Người thân=%s", pszOwnerPhone, pszRelativePhone);
     }
 }
 
-void load_phones_from_nvs(void)
+void LoadPhoneNumbersFromNvs(void)
 {
-    nvs_handle_t my_handle;
-    if (nvs_open("storage", NVS_READONLY, &my_handle) == ESP_OK)
+    nvs_handle_t hNvs;
+    if (nvs_open("storage", NVS_READONLY, &hNvs) == ESP_OK)
     {
-        size_t size_own = sizeof(g_owner_phone);
-        size_t size_rel = sizeof(g_relative_phone); 
+        size_t cbOwnerPhone = sizeof(s_szOwnerPhone);
+        size_t cbRelativePhone = sizeof(s_szRelativePhone); 
 
-        nvs_get_str(my_handle, "own_phone", g_owner_phone, &size_own);
-        nvs_get_str(my_handle, "rel_phone", g_relative_phone, &size_rel);
+        nvs_get_str(hNvs, "own_phone", s_szOwnerPhone, &cbOwnerPhone);
+        nvs_get_str(hNvs, "rel_phone", s_szRelativePhone, &cbRelativePhone);
 
-        ESP_LOGI(TAG, "Đã nạp SĐT từ NVS Flash: Chủ xe=%s | Người thân=%s", g_owner_phone, g_relative_phone);
-        nvs_close(my_handle);
+        ESP_LOGI(s_pszTag, "Đã nạp SĐT từ NVS Flash: Chủ xe=%s | Người thân=%s", s_szOwnerPhone, s_szRelativePhone);
+        nvs_close(hNvs);
     }
 }
 
-// HÀM ĐỒNG BỘ SĐT 
+// synchronize phone numbers
 
-static bool sim_fetch_single_node(const char *node_name, char *out_phone, size_t max_len)
+static bool FetchSimNode(const char *pszNodeName, char *pszOutputPhone, size_t cbMaxLength)
 {
-    uint8_t rx_buf[256] = {0};
-    char url[160];
+    uint8_t au8RxBuffer[256] = {0};
+    char szUrl[160];
 
-    sim_send_cmd("AT+HTTPTERM", "OK", 300);
+    SendSimCommand("AT+HTTPTERM", "OK", 300);
 
-    if (sim_send_cmd("AT+HTTPINIT", "OK", 1000) != ESP_OK)
+    if (SendSimCommand("AT+HTTPINIT", "OK", 1000) != ESP_OK)
     {
         return false;
     }
 
-    snprintf(url, sizeof(url), "AT+HTTPPARA=\"URL\",\"https://gps-tracking-a01d3-default-rtdb.asia-southeast1.firebasedatabase.app/vehicle/%s.json\"", node_name);
-    sim_send_cmd(url, "OK", 1000);
+    snprintf(szUrl, sizeof(szUrl), "AT+HTTPPARA=\"URL\",\"https://gps-tracking-a01d3-default-rtdb.asia-southeast1.firebasedatabase.app/vehicle/%s.json\"", pszNodeName);
+    SendSimCommand(szUrl, "OK", 1000);
 
     uart_flush_input(SIM_UART_NUM);
     uart_write_bytes(SIM_UART_NUM, "AT+HTTPACTION=0\r\n", 17);
 
-    bool success = false;
-    TickType_t start = xTaskGetTickCount();
-    while ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(5000))
+    bool bSuccess = false;
+    TickType_t tickStart = xTaskGetTickCount();
+    while ((xTaskGetTickCount() - tickStart) < pdMS_TO_TICKS(5000))
     {
-        memset(rx_buf, 0, sizeof(rx_buf));
-        int len = uart_read_bytes(SIM_UART_NUM, rx_buf, sizeof(rx_buf) - 1, pdMS_TO_TICKS(400));
-        if (len > 0)
+        memset(au8RxBuffer, 0, sizeof(au8RxBuffer));
+        int nBytesRead = uart_read_bytes(SIM_UART_NUM, au8RxBuffer, sizeof(au8RxBuffer) - 1, pdMS_TO_TICKS(400));
+        if (nBytesRead > 0)
         {
-            rx_buf[len] = '\0';
-            if (strstr((char *)rx_buf, "+HTTPACTION: 0,200") != NULL || strstr((char *)rx_buf, "+HTTPACTION: 0, 200") != NULL)
+            au8RxBuffer[nBytesRead] = '\0';
+            if (strstr((char *)au8RxBuffer, "+HTTPACTION: 0,200") != NULL || strstr((char *)au8RxBuffer, "+HTTPACTION: 0, 200") != NULL)
             {
-                success = true;
+                bSuccess = true;
                 break;
             }
-            else if (strstr((char *)rx_buf, "+HTTPACTION:") != NULL)
+            else if (strstr((char *)au8RxBuffer, "+HTTPACTION:") != NULL)
             {
                 break;
             }
         }
     }
 
-    if (success)
+    if (bSuccess)
     {
         uart_flush_input(SIM_UART_NUM);
         uart_write_bytes(SIM_UART_NUM, "AT+HTTPREAD=0,64\r\n", 18);
         vTaskDelay(pdMS_TO_TICKS(300));
 
-        memset(rx_buf, 0, sizeof(rx_buf));
-        int len = uart_read_bytes(SIM_UART_NUM, rx_buf, sizeof(rx_buf) - 1, pdMS_TO_TICKS(1000));
-        if (len > 0)
+        memset(au8RxBuffer, 0, sizeof(au8RxBuffer));
+        int nBytesRead = uart_read_bytes(SIM_UART_NUM, au8RxBuffer, sizeof(au8RxBuffer) - 1, pdMS_TO_TICKS(1000));
+        if (nBytesRead > 0)
         {
-            rx_buf[len] = '\0';
-            char *p1 = strchr((char *)rx_buf, '"');
-            if (p1)
+            au8RxBuffer[nBytesRead] = '\0';
+            char *pszFirstQuote = strchr((char *)au8RxBuffer, '"');
+            if (pszFirstQuote)
             {
-                p1++;
-                char *p2 = strchr(p1, '"');
-                if (p2)
+                pszFirstQuote++;
+                char *pszSecondQuote = strchr(pszFirstQuote, '"');
+                if (pszSecondQuote)
                 {
-                    *p2 = '\0';
-                    if (strlen(p1) >= 9 && strlen(p1) < max_len)
+                    *pszSecondQuote = '\0';
+                    if (strlen(pszFirstQuote) >= 9 && strlen(pszFirstQuote) < cbMaxLength)
                     {
-                        strncpy(out_phone, p1, max_len - 1);
-                        out_phone[max_len - 1] = '\0';
-                        sim_send_cmd("AT+HTTPTERM", "OK", 300);
+                        strncpy(pszOutputPhone, pszFirstQuote, cbMaxLength - 1);
+                        pszOutputPhone[cbMaxLength - 1] = '\0';
+                        SendSimCommand("AT+HTTPTERM", "OK", 300);
                         return true;
                     }
                 }
@@ -169,118 +169,118 @@ static bool sim_fetch_single_node(const char *node_name, char *out_phone, size_t
         }
     }
 
-    sim_send_cmd("AT+HTTPTERM", "OK", 300);
+    SendSimCommand("AT+HTTPTERM", "OK", 300);
     return false;
 }
 
-void sim_boot_sync_phones_from_firebase(void)
+void SyncPhoneNumbersFromFirebase(void)
 {
-    ESP_LOGI(TAG, "Bắt đầu kiểm tra sóng 4G ...");
+    ESP_LOGI(s_pszTag, "Bắt đầu kiểm tra sóng 4G ...");
 
-    // 1. Chờ SIM đăng ký mạng 4G 
-    bool network_ready = false;
-    uint8_t net_buf[64] = {0};
+    // 1. wait for the SIM to register on the 4G network
+    bool bNetworkReady = false;
+    uint8_t au8NetworkBuffer[64] = {0};
 
-    for (int i = 0; i < 12; i++) // Đợi  12s
+    for (int iSecond = 0; iSecond < 12; iSecond++) // wait up to 12 seconds
     {
         uart_flush_input(SIM_UART_NUM);
         uart_write_bytes(SIM_UART_NUM, "AT+CGATT?\r\n", 11);
-        memset(net_buf, 0, sizeof(net_buf));
-        int len = uart_read_bytes(SIM_UART_NUM, net_buf, sizeof(net_buf) - 1, pdMS_TO_TICKS(500));
+        memset(au8NetworkBuffer, 0, sizeof(au8NetworkBuffer));
+        int nBytesRead = uart_read_bytes(SIM_UART_NUM, au8NetworkBuffer, sizeof(au8NetworkBuffer) - 1, pdMS_TO_TICKS(500));
 
-        if (len > 0 && strstr((char *)net_buf, "+CGATT: 1") != NULL)
+        if (nBytesRead > 0 && strstr((char *)au8NetworkBuffer, "+CGATT: 1") != NULL)
         {
-            network_ready = true;
-            ESP_LOGI(TAG, "SIM đã bat mạng 4G thành công!");
+            bNetworkReady = true;
+            ESP_LOGI(s_pszTag, "SIM đã bat mạng 4G thành công!");
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 
-    if (!network_ready)
+    if (!bNetworkReady)
     {
-        ESP_LOGE(TAG, "SIM chưa có sóng 4G lúc Boot.");
+        ESP_LOGE(s_pszTag, "SIM chưa có sóng 4G lúc Boot.");
         return;
     }
 
-    // 2. Mở kết nối NETOPEN
-    sim_send_cmd("AT+CGDCONT=1,\"IP\",\"v-internet\"", "OK", 1000);
-    sim_send_cmd("AT+NETOPEN", "OK", 2000);
+    // 2. open the network connection
+    SendSimCommand("AT+CGDCONT=1,\"IP\",\"v-internet\"", "OK", 1000);
+    SendSimCommand("AT+NETOPEN", "OK", 2000);
     vTaskDelay(pdMS_TO_TICKS(1000));
 
-    // 3. Kéo SĐT từ Firebase 
-    char fetched_owner[16] = {0};
-    char fetched_rel[16] = {0};
+    // 3. fetch phone numbers from Firebase
+    char szFetchedOwner[16] = {0};
+    char szFetchedRelative[16] = {0};
 
-    bool own_ok = sim_fetch_single_node("owner_phone", fetched_owner, sizeof(fetched_owner));
+    bool bOwnerFetchSucceeded = FetchSimNode("owner_phone", szFetchedOwner, sizeof(szFetchedOwner));
     vTaskDelay(pdMS_TO_TICKS(1000)); 
 
-    bool rel_ok = sim_fetch_single_node("relative_phone", fetched_rel, sizeof(fetched_rel));
+    bool bRelativeFetchSucceeded = FetchSimNode("relative_phone", szFetchedRelative, sizeof(szFetchedRelative));
     vTaskDelay(pdMS_TO_TICKS(1000));
 
-    // 4. So sánh và Cập nhật NVS Flash
-    bool is_updated = false;
+    // 4. compare values and update NVS flash
+    bool bPhoneNumbersUpdated = false;
 
-    if (own_ok && strlen(fetched_owner) >= 9 && strcmp(g_owner_phone, fetched_owner) != 0)
+    if (bOwnerFetchSucceeded && strlen(szFetchedOwner) >= 9 && strcmp(s_szOwnerPhone, szFetchedOwner) != 0)
     {
-        ESP_LOGI(TAG, "Cập nhật SĐT CHỦ XE từ Firebase: %s -> %s", g_owner_phone, fetched_owner);
-        snprintf(g_owner_phone, sizeof(g_owner_phone), "%s", fetched_owner);
-        is_updated = true;
+        ESP_LOGI(s_pszTag, "Cập nhật SĐT CHỦ XE từ Firebase: %s -> %s", s_szOwnerPhone, szFetchedOwner);
+        snprintf(s_szOwnerPhone, sizeof(s_szOwnerPhone), "%s", szFetchedOwner);
+        bPhoneNumbersUpdated = true;
     }
 
-    if (rel_ok && strlen(fetched_rel) >= 9 && strcmp(g_relative_phone, fetched_rel) != 0)
+    if (bRelativeFetchSucceeded && strlen(szFetchedRelative) >= 9 && strcmp(s_szRelativePhone, szFetchedRelative) != 0)
     {
-        ESP_LOGI(TAG, "Cập nhật SĐT NGƯỜI THÂN từ Firebase: %s -> %s", g_relative_phone, fetched_rel);
-        snprintf(g_relative_phone, sizeof(g_relative_phone), "%s", fetched_rel);
-        is_updated = true;
+        ESP_LOGI(s_pszTag, "Cập nhật SĐT NGƯỜI THÂN từ Firebase: %s -> %s", s_szRelativePhone, szFetchedRelative);
+        snprintf(s_szRelativePhone, sizeof(s_szRelativePhone), "%s", szFetchedRelative);
+        bPhoneNumbersUpdated = true;
     }
 
-    if (is_updated)
+    if (bPhoneNumbersUpdated)
     {
-        save_phones_to_nvs(g_owner_phone, g_relative_phone);
+        SavePhoneNumbersToNvs(s_szOwnerPhone, s_szRelativePhone);
     }
 
-    ESP_LOGI(TAG, "Khóa đồng bộ SĐT!");
+    ESP_LOGI(s_pszTag, "Khóa đồng bộ SĐT!");
 }
 
-// HÀM TIẾP NHẬN TÍN HIỆU XÁC THỰC THÀNH CÔNG TỪ BLE
-void main_system_auth_success(void)
+// handle a successful BLE authentication
+void NotifyMainSystemAuthSuccess(void)
 {
-    if (xAuthSemaphore != NULL)
+    if (g_hAuthSemaphore != NULL)
     {
-        xSemaphoreGive(xAuthSemaphore);
-        ESP_LOGI(TAG, "Đã tiếp nhận tín hiệu từ BLE! Mở khóa xe cấp tốc...");
+        xSemaphoreGive(g_hAuthSemaphore);
+        ESP_LOGI(s_pszTag, "Đã tiếp nhận tín hiệu từ BLE! Mở khóa xe cấp tốc...");
     }
 }
 
-// HÀM GỬI TIN NHẮN SMS CHỨA LINK GOOGLE MAPS
-void sim_send_sms(const char *phone_number, const char *message)
+// send an SMS with a Google Maps link
+void SendSimSms(const char *pszPhoneNumber, const char *pszMessage)
 {
-    char cmd[64];
+    char szCommand[64];
 
-    snprintf(cmd, sizeof(cmd), "AT+CMGF=1\r\n");
-    uart_write_bytes(SIM_UART_NUM, cmd, strlen(cmd));
+    snprintf(szCommand, sizeof(szCommand), "AT+CMGF=1\r\n");
+    uart_write_bytes(SIM_UART_NUM, szCommand, strlen(szCommand));
     vTaskDelay(pdMS_TO_TICKS(300));
 
-    snprintf(cmd, sizeof(cmd), "AT+CMGS=\"%s\"\r\n", phone_number);
-    uart_write_bytes(SIM_UART_NUM, cmd, strlen(cmd));
+    snprintf(szCommand, sizeof(szCommand), "AT+CMGS=\"%s\"\r\n", pszPhoneNumber);
+    uart_write_bytes(SIM_UART_NUM, szCommand, strlen(szCommand));
     vTaskDelay(pdMS_TO_TICKS(500));
 
-    uart_write_bytes(SIM_UART_NUM, message, strlen(message));
+    uart_write_bytes(SIM_UART_NUM, pszMessage, strlen(pszMessage));
 
-    uint8_t ctrl_z = 0x1A;
-    uart_write_bytes(SIM_UART_NUM, (const char *)&ctrl_z, 1);
+    uint8_t u8CtrlZ = 0x1A;
+    uart_write_bytes(SIM_UART_NUM, (const char *)&u8CtrlZ, 1);
     vTaskDelay(pdMS_TO_TICKS(3000));
 
-    ESP_LOGI(TAG, "Đã gửi tin nhắn SMS: %s", phone_number);
+    ESP_LOGI(s_pszTag, "Đã gửi tin nhắn SMS: %s", pszPhoneNumber);
 }
 
-// HÀM ỔN ĐỊNH UART CHO SIM SAU KHI THỨC GIẤC
-void sim_stabilize_uart(void)
+// stabilize the SIM UART after wake-up
+void StabilizeSimUart(void)
 {
     uart_flush_input(SIM_UART_NUM);
 
-    for (int i = 0; i < 3; i++)
+    for (int iAttempt = 0; iAttempt < 3; iAttempt++)
     {
         uart_write_bytes(SIM_UART_NUM, "AT\r\n", 4);
         vTaskDelay(pdMS_TO_TICKS(150));
@@ -290,182 +290,182 @@ void sim_stabilize_uart(void)
     ESP_LOGI("SIM_UTIL", "Đường truyền UART với SIM đã sạch sẽ và sẵn sàng!");
 }
 
-// CHU TRÌNH CẤP NGUỒN SIM
-void power_on_sequence(void)
+// SIM power-on sequence
+void PowerOnSim(void)
 {
-    ESP_LOGI(TAG, "KHỞI ĐỘNG KÍCH NGUỒN MODULE SIM");
+    ESP_LOGI(s_pszTag, "KHỞI ĐỘNG KÍCH NGUỒN MODULE SIM");
 
     gpio_set_level(SIM_SLEEP_PIN, 0);
     vTaskDelay(pdMS_TO_TICKS(500));
 
-    ESP_LOGI(TAG, "-> Chân PWR lên HIGH (Giữ 3s)...", SIM_SLEEP_PIN);
+    ESP_LOGI(s_pszTag, "-> Chân PWR lên HIGH (Giữ 3s)...", SIM_SLEEP_PIN);
     gpio_set_level(SIM_SLEEP_PIN, 1);
     vTaskDelay(pdMS_TO_TICKS(3000));
 
     gpio_set_level(SIM_SLEEP_PIN, 0);
-    ESP_LOGI(TAG, "-> Đã thả chân PWR về LOW SIM bám mạng ổn định trong 5s...");
+    ESP_LOGI(s_pszTag, "-> Đã thả chân PWR về LOW SIM bám mạng ổn định trong 5s...");
     vTaskDelay(pdMS_TO_TICKS(5000));
 }
 
 void app_main(void)
 {
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND)
+    esp_err_t eResult = nvs_flash_init();
+    if (eResult == ESP_ERR_NVS_NO_FREE_PAGES || eResult == ESP_ERR_NVS_NEW_VERSION_FOUND)
     {
         ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
+        eResult = nvs_flash_init();
     }
-    ESP_ERROR_CHECK(ret);
+    ESP_ERROR_CHECK(eResult);
 
-    // 1. Nạp 2 SĐT hiện có từ NVS Flash ra RAM
-    load_phones_from_nvs();
+    // 1. load both phone numbers from NVS flash into RAM
+    LoadPhoneNumbersFromNvs();
 
-    xStateMutex = xSemaphoreCreateMutex();
-    xSimMutex = xSemaphoreCreateMutex();
+    g_hStateMutex = xSemaphoreCreateMutex();
+    g_hSimMutex = xSemaphoreCreateMutex();
 
-    xWakeSemaphore = xSemaphoreCreateBinary();
-    xAuthSemaphore = xSemaphoreCreateBinary();
-    xCallSemaphore = xSemaphoreCreateBinary();
-    xRemoteWakeSemaphore = xSemaphoreCreateBinary();
-    xSleepAgainSemaphore = xSemaphoreCreateBinary();
-    xFirebaseDoneSemaphore = xSemaphoreCreateBinary();
+    g_hWakeSemaphore = xSemaphoreCreateBinary();
+    g_hAuthSemaphore = xSemaphoreCreateBinary();
+    g_hCallSemaphore = xSemaphoreCreateBinary();
+    g_hRemoteWakeSemaphore = xSemaphoreCreateBinary();
+    g_hSleepAgainSemaphore = xSemaphoreCreateBinary();
+    g_hFirebaseDoneSemaphore = xSemaphoreCreateBinary();
 
-    buzzer_init();
-    relay_init();
+    InitializeBuzzer();
+    InitializeRelay();
 
-    gpio_config_t io_conf = {
+    gpio_config_t stWakeupIoConfig = {
         .pin_bit_mask = (1ULL << WAKEUP_GPIO_PIN),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_ENABLE,
         .intr_type = GPIO_INTR_HIGH_LEVEL};
-    gpio_config(&io_conf);
+    gpio_config(&stWakeupIoConfig);
     gpio_wakeup_enable(WAKEUP_GPIO_PIN, GPIO_INTR_HIGH_LEVEL);
 
-    gpio_config_t sleep_pin_conf = {
+    gpio_config_t stSleepPinConfig = {
         .pin_bit_mask = (1ULL << SIM_SLEEP_PIN),
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE};
-    gpio_config(&sleep_pin_conf);
+    gpio_config(&stSleepPinConfig);
 
     esp_sleep_enable_gpio_wakeup();
 
-    power_on_sequence();
-    mpu6050_init();
-    ble_driver_init();
-    sim_a7600e_init(); // Khởi tạo SIM trên UART 1
+    PowerOnSim();
+    InitializeMpu6050();
+    InitializeBleDriver();
+    InitializeSimA7600E(); // initialize the SIM on UART 1
 
   
-    // ĐỒNG BỘ SĐT 
+    // synchronize phone numbers
   
-    xSemaphoreTake(xSimMutex, portMAX_DELAY);
-    sim_boot_sync_phones_from_firebase();
-    xSemaphoreGive(xSimMutex);
+    xSemaphoreTake(g_hSimMutex, portMAX_DELAY);
+    SyncPhoneNumbersFromFirebase();
+    xSemaphoreGive(g_hSimMutex);
 
-    // Khởi tạo GPS NEO-6M trên UART_NUM_0 
-    ESP_ERROR_CHECK(neo6m_init_default());
+    // initialize the NEO-6M GPS on UART 0
+    ESP_ERROR_CHECK(InitializeNeo6mDefault());
 
-    ESP_LOGI(TAG, " HE THONG TASK HOAN THANH");
+    ESP_LOGI(s_pszTag, " HE THONG TASK HOAN THANH");
 
-    // Tạo các Task hệ thống
-    xTaskCreate(remote_find_task, "Find_Task", 4096, NULL, 5, NULL);
-    xTaskCreate(mpu_monitor_task, "MPU_Task", 3072, NULL, 5, NULL);
-    xTaskCreate(fall_detect_task, "Fall_Task", 4096, NULL, 5, NULL);
-    xTaskCreate(central_control_task, "Control_Task", 4096, NULL, 4, NULL);
-    xTaskCreate(sim_gps_network_task, "SIM_Task", 6144, NULL, 4, NULL);
-    xTaskCreate(ble_auth_task, "BLE_Task", 4096, NULL, 3, NULL);
+    // create system tasks
+    xTaskCreate(FindVehicleRemotelyTask, "Find_Task", 4096, NULL, 5, NULL);
+    xTaskCreate(MonitorMpuTask, "MPU_Task", 3072, NULL, 5, NULL);
+    xTaskCreate(DetectFallTask, "Fall_Task", 4096, NULL, 5, NULL);
+    xTaskCreate(ControlSystemTask, "Control_Task", 4096, NULL, 4, NULL);
+    xTaskCreate(RunSimGpsNetworkTask, "SIM_Task", 6144, NULL, 4, NULL);
+    xTaskCreate(AuthenticateBleTask, "BLE_Task", 4096, NULL, 3, NULL);
 }
 
-// TASK 1: QUẢN LÝ NGỦ TIMER 3S
-void mpu_monitor_task(void *pvParameters)
+// task 1: manage timer-based sleep
+void MonitorMpuTask(void *pvTaskParameters)
 {
-    float pitch = 0.0;
-    int consecutive_tilt_count = 0;
-    const int TILT_THRESHOLD_COUNT = 13;
+    float flPitch = 0.0;
+    int nConsecutiveTiltCount = 0;
+    const int nTiltThresholdCount = 13;
 
     vTaskDelay(pdMS_TO_TICKS(1000));
 
     while (1)
     {
-        if (mpu6050_get_pitch(&pitch) == ESP_OK)
+        if (GetMpu6050Pitch(&flPitch) == ESP_OK)
         {
-            xSemaphoreTake(xStateMutex, portMAX_DELAY);
-            system_state_t current_state = g_system_state;
-            xSemaphoreGive(xStateMutex);
+            xSemaphoreTake(g_hStateMutex, portMAX_DELAY);
+            system_state_t eCurrentState = s_eSystemState;
+            xSemaphoreGive(g_hStateMutex);
 
-            if (fabs(pitch) > 10.0 && fabs(pitch) <= 30.0)
+            if (fabs(flPitch) > 10.0 && fabs(flPitch) <= 30.0)
             {
-                consecutive_tilt_count++;
-                ESP_LOGW(TAG, "Xe nghieng! Dem thoi gian: %d/%d (Pitch: %.2f)", consecutive_tilt_count, TILT_THRESHOLD_COUNT, pitch);
+                nConsecutiveTiltCount++;
+                ESP_LOGW(s_pszTag, "Xe nghieng! Dem thoi gian: %d/%d (Pitch: %.2f)", nConsecutiveTiltCount, nTiltThresholdCount, flPitch);
 
-                if (consecutive_tilt_count >= TILT_THRESHOLD_COUNT)
+                if (nConsecutiveTiltCount >= nTiltThresholdCount)
                 {
-                    if (xSemaphoreTake(xSimMutex, 0) == pdTRUE)
+                    if (xSemaphoreTake(g_hSimMutex, 0) == pdTRUE)
                     {
-                        xSemaphoreGive(xSimMutex);
+                        xSemaphoreGive(g_hSimMutex);
 
-                        xSemaphoreTake(xStateMutex, portMAX_DELAY);
-                        g_system_state = STATE_SLEEPING;
-                        xSemaphoreGive(xStateMutex);
+                        xSemaphoreTake(g_hStateMutex, portMAX_DELAY);
+                        s_eSystemState = STATE_SLEEPING;
+                        xSemaphoreGive(g_hStateMutex);
 
-                        relay_off();
-                        buzzer_off();
-                        ble_driver_stop_advertising();
+                        TurnRelayOff();
+                        TurnBuzzerOff();
+                        StopBleAdvertising();
 
                         esp_sleep_enable_timer_wakeup(3 * 1000000ULL);
                         gpio_set_level(SIM_SLEEP_PIN, 0);
 
-                        ESP_LOGE(TAG, "HỆ THỐNG VÀO GIẤC NGỦ LIGHT SLEEP (TIMER 3S)...");
+                        ESP_LOGE(s_pszTag, "HỆ THỐNG VÀO GIẤC NGỦ LIGHT SLEEP (TIMER 3S)...");
 
                         esp_light_sleep_start();
 
-                        // CHỦ ĐỘNG HỎI TRẠNG THÁI CUỘC GỌI BẰNG AT+CPAS
-                        xSemaphoreTake(xSimMutex, portMAX_DELAY);
+                        // check the call state with AT+CPAS
+                        xSemaphoreTake(g_hSimMutex, portMAX_DELAY);
                         uart_flush_input(SIM_UART_NUM);
                         uart_write_bytes(SIM_UART_NUM, "AT+CPAS\r\n", 9);
 
-                        uint8_t cpas_buf[64] = {0};
-                        int len = uart_read_bytes(SIM_UART_NUM, cpas_buf, sizeof(cpas_buf) - 1, pdMS_TO_TICKS(200));
-                        xSemaphoreGive(xSimMutex);
+                        uint8_t au8CpasBuffer[64] = {0};
+                        int nBytesRead = uart_read_bytes(SIM_UART_NUM, au8CpasBuffer, sizeof(au8CpasBuffer) - 1, pdMS_TO_TICKS(200));
+                        xSemaphoreGive(g_hSimMutex);
 
-                        if (len > 0)
+                        if (nBytesRead > 0)
                         {
-                            cpas_buf[len] = '\0';
-                            if (strstr((char *)cpas_buf, "+CPAS: 3") != NULL || strstr((char *)cpas_buf, "RING") != NULL)
+                            au8CpasBuffer[nBytesRead] = '\0';
+                            if (strstr((char *)au8CpasBuffer, "+CPAS: 3") != NULL || strstr((char *)au8CpasBuffer, "RING") != NULL)
                             {
-                                ESP_LOGW(TAG, "Phát hiện nháy máy tìm xe! Kích hoạt Task 5...");
+                                ESP_LOGW(s_pszTag, "Phát hiện nháy máy tìm xe! Kích hoạt Task 5...");
 
-                                xSemaphoreGive(xRemoteWakeSemaphore);
-                                xSemaphoreTake(xSleepAgainSemaphore, portMAX_DELAY);
+                                xSemaphoreGive(g_hRemoteWakeSemaphore);
+                                xSemaphoreTake(g_hSleepAgainSemaphore, portMAX_DELAY);
 
-                                consecutive_tilt_count = TILT_THRESHOLD_COUNT;
+                                nConsecutiveTiltCount = nTiltThresholdCount;
                                 continue;
                             }
                         }
 
-                        consecutive_tilt_count = TILT_THRESHOLD_COUNT;
+                        nConsecutiveTiltCount = nTiltThresholdCount;
                         continue;
                     }
                     else
                     {
-                        ESP_LOGW(TAG, "[MPU] SIM đang bận, hoãn giấc ngủ...");
-                        consecutive_tilt_count = TILT_THRESHOLD_COUNT - 3;
+                        ESP_LOGW(s_pszTag, "[MPU] SIM đang bận, hoãn giấc ngủ...");
+                        nConsecutiveTiltCount = nTiltThresholdCount - 3;
                     }
                 }
             }
-            else if (fabs(pitch) <= 10.0)
+            else if (fabs(flPitch) <= 10.0)
             {
-                consecutive_tilt_count = 0;
-                if (current_state == STATE_SLEEPING)
+                nConsecutiveTiltCount = 0;
+                if (eCurrentState == STATE_SLEEPING)
                 {
-                    xSemaphoreTake(xStateMutex, portMAX_DELAY);
-                    g_system_state = STATE_VERIFYING;
-                    xSemaphoreGive(xStateMutex);
+                    xSemaphoreTake(g_hStateMutex, portMAX_DELAY);
+                    s_eSystemState = STATE_VERIFYING;
+                    xSemaphoreGive(g_hStateMutex);
 
-                    xSemaphoreGive(xWakeSemaphore);
-                    ESP_LOGI(TAG, "Xe dựng thẳng! Kích hoạt TIẾN TRÌNH XÁC THỰC...");
+                    xSemaphoreGive(g_hWakeSemaphore);
+                    ESP_LOGI(s_pszTag, "Xe dựng thẳng! Kích hoạt TIẾN TRÌNH XÁC THỰC...");
                 }
             }
         }
@@ -473,343 +473,343 @@ void mpu_monitor_task(void *pvParameters)
     }
 }
 
-// TASK: PHÁT HIỆN XE NGÃ / TAI NẠN (>30 ĐỘ) -> SMS + GỌI CHO SĐT NGƯỜI THÂN
-void fall_detect_task(void *pvParameters)
+// task: detect a fall or crash above 30 degrees, then alert the relative
+void DetectFallTask(void *pvTaskParameters)
 {
-    float pitch = 0.0;
-    bool fall_alert_sent = false;
-    neo6m_gps_data_t gps_data = {0};
+    float flPitch = 0.0;
+    bool bFallAlertSent = false;
+    neo6m_gps_data_t stGpsData = {0};
 
     vTaskDelay(pdMS_TO_TICKS(2000));
 
     while (1)
     {
-        if (mpu6050_get_pitch(&pitch) == ESP_OK)
+        if (GetMpu6050Pitch(&flPitch) == ESP_OK)
         {
-            if (fabs(pitch) > 30.0)
+            if (fabs(flPitch) > 30.0)
             {
-                if (!fall_alert_sent)
+                if (!bFallAlertSent)
                 {
-                    ESP_LOGW(TAG, "Phát hiện xe nghiêng ngã (Pitch: %.2f°)! Đếm ngược 20s xác nhận...", pitch);
+                    ESP_LOGW(s_pszTag, "Phát hiện xe nghiêng ngã (Pitch: %.2f°)! Đếm ngược 20s xác nhận...", flPitch);
 
-                    bool still_fallen = true;
+                    bool bStillFallen = true;
 
-                    // Lọc báo động giả trong 20s
-                    for (int i = 0; i < 200; i++)
+                    // wait 20 seconds to filter out false alarms
+                    for (int iSecond = 0; iSecond < 200; iSecond++)
                     {
                         vTaskDelay(pdMS_TO_TICKS(100));
 
-                        if (mpu6050_get_pitch(&pitch) == ESP_OK)
+                        if (GetMpu6050Pitch(&flPitch) == ESP_OK)
                         {
-                            if (fabs(pitch) < 20.0)
+                            if (fabs(flPitch) < 20.0)
                             {
-                                still_fallen = false;
-                                ESP_LOGI(TAG, "Xe đã được dựng dậy (Pitch: %.2f°)! HỦY BÁO ĐỘNG GIẢ.", pitch);
+                                bStillFallen = false;
+                                ESP_LOGI(s_pszTag, "Xe đã được dựng dậy (Pitch: %.2f°)! HỦY BÁO ĐỘNG GIẢ.", flPitch);
                                 break;
                             }
                         }
                     }
 
-                    if (still_fallen)
+                    if (bStillFallen)
                     {
-                        ESP_LOGE(TAG, "Gửi SMS và gọi điện cho SĐT NGƯỜI THÂN: %s", g_relative_phone);
+                        ESP_LOGE(s_pszTag, "Gửi SMS và gọi điện cho SĐT NGƯỜI THÂN: %s", s_szRelativePhone);
 
-                        if (xSemaphoreTake(xSimMutex, pdMS_TO_TICKS(5000)) == pdTRUE)
+                        if (xSemaphoreTake(g_hSimMutex, pdMS_TO_TICKS(5000)) == pdTRUE)
                         {
-                            neo6m_read_gps(&gps_data);
-                            double lat = gps_data.valid ? (double)gps_data.latitude : g_last_saved_lat;
-                            double lng = gps_data.valid ? (double)gps_data.longitude : g_last_saved_lng;
+                            ReadNeo6mGps(&stGpsData);
+                            double dbLatitude = stGpsData.bValid ? (double)stGpsData.flLatitude : s_dbLastSavedLatitude;
+                            double dbLongitude = stGpsData.bValid ? (double)stGpsData.flLongitude : s_dbLastSavedLongitude;
 
-                            char sms_msg[160];
-                            snprintf(sms_msg, sizeof(sms_msg),
+                            char szSmsMessage[160];
+                            snprintf(szSmsMessage, sizeof(szSmsMessage),
                                      "CANH BAO TAI NAN: Xe bi nga! Vi tri hien tai: https://maps.google.com/?q=%.6f,%.6f",
-                                     lat, lng);
+                                     dbLatitude, dbLongitude);
 
-                            // Gửi SMS cho SĐT NGƯỜI THÂN
-                            sim_send_sms(g_relative_phone, sms_msg);
+                            // send SMS to the relative
+                            SendSimSms(s_szRelativePhone, szSmsMessage);
                             vTaskDelay(pdMS_TO_TICKS(1000));
 
-                            ESP_LOGE(TAG, "Đang gọi điện báo động cứu hộ tới NGƯỜI THÂN: %s", g_relative_phone);
-                            sim_make_call(g_relative_phone);
+                            ESP_LOGE(s_pszTag, "Đang gọi điện báo động cứu hộ tới NGƯỜI THÂN: %s", s_szRelativePhone);
+                            MakeSimCall(s_szRelativePhone);
                             vTaskDelay(pdMS_TO_TICKS(8000));
-                            sim_hang_up();
+                            HangUpSimCall();
 
-                            xSemaphoreGive(xSimMutex);
-                            fall_alert_sent = true;
+                            xSemaphoreGive(g_hSimMutex);
+                            bFallAlertSent = true;
                         }
                     }
                 }
             }
-            else if (fabs(pitch) < 15.0)
+            else if (fabs(flPitch) < 15.0)
             {
-                fall_alert_sent = false;
+                bFallAlertSent = false;
             }
         }
         vTaskDelay(pdMS_TO_TICKS(500));
     }
 }
 
-// TASK 5: DẬP MÁY & KÍCH HOẠT TASK 3 PUSH FIREBASE
-void remote_find_task(void *pvParameters)
+// task 5: hang up and trigger the Firebase location update
+void FindVehicleRemotelyTask(void *pvTaskParameters)
 {
     while (1)
     {
-        if (xSemaphoreTake(xRemoteWakeSemaphore, portMAX_DELAY) == pdTRUE)
+        if (xSemaphoreTake(g_hRemoteWakeSemaphore, portMAX_DELAY) == pdTRUE)
         {
-            ESP_LOGI(TAG, "[TASK 5] Nhận lệnh cập nhật vị trí từ xa (Nháy máy)...");
+            ESP_LOGI(s_pszTag, "[TASK 5] Nhận lệnh cập nhật vị trí từ xa (Nháy máy)...");
 
-            if (xSemaphoreTake(xSimMutex, pdMS_TO_TICKS(2000)) == pdTRUE)
+            if (xSemaphoreTake(g_hSimMutex, pdMS_TO_TICKS(2000)) == pdTRUE)
             {
-                ESP_LOGI(TAG, "[ATH] Tiến hành dập cuộc gọi...");
+                ESP_LOGI(s_pszTag, "[ATH] Tiến hành dập cuộc gọi...");
                 uart_write_bytes(SIM_UART_NUM, "ATH\r\n", 5);
                 vTaskDelay(pdMS_TO_TICKS(500));
                 uart_flush_input(SIM_UART_NUM);
-                xSemaphoreGive(xSimMutex);
+                xSemaphoreGive(g_hSimMutex);
             }
 
             vTaskDelay(pdMS_TO_TICKS(1000));
-            xSemaphoreTake(xFirebaseDoneSemaphore, 0);
+            xSemaphoreTake(g_hFirebaseDoneSemaphore, 0);
 
-            xSemaphoreTake(xStateMutex, portMAX_DELAY);
-            g_system_state = STATE_REMOTE_FINDING;
-            xSemaphoreGive(xStateMutex);
+            xSemaphoreTake(g_hStateMutex, portMAX_DELAY);
+            s_eSystemState = STATE_REMOTE_FINDING;
+            xSemaphoreGive(g_hStateMutex);
 
-            ESP_LOGI(TAG, "Đang đợi Task 3 bắn tọa độ nóng lên Firebase (Tối đa 15s)...");
-            if (xSemaphoreTake(xFirebaseDoneSemaphore, pdMS_TO_TICKS(15000)) == pdTRUE)
+            ESP_LOGI(s_pszTag, "Đang đợi Task 3 bắn tọa độ nóng lên Firebase (Tối đa 15s)...");
+            if (xSemaphoreTake(g_hFirebaseDoneSemaphore, pdMS_TO_TICKS(15000)) == pdTRUE)
             {
-                ESP_LOGI(TAG, "Task 3 đã Push Firebase THÀNH CÔNG!");
+                ESP_LOGI(s_pszTag, "Task 3 đã Push Firebase THÀNH CÔNG!");
             }
             else
             {
-                ESP_LOGE(TAG, "Timeout! Mạng quá yếu.");
+                ESP_LOGE(s_pszTag, "Timeout! Mạng quá yếu.");
             }
 
-            xSemaphoreTake(xStateMutex, portMAX_DELAY);
-            g_system_state = STATE_SLEEPING;
-            xSemaphoreGive(xStateMutex);
+            xSemaphoreTake(g_hStateMutex, portMAX_DELAY);
+            s_eSystemState = STATE_SLEEPING;
+            xSemaphoreGive(g_hStateMutex);
 
-            xSemaphoreGive(xSleepAgainSemaphore);
+            xSemaphoreGive(g_hSleepAgainSemaphore);
         }
     }
 }
 
-// TASK 2: TRUNG TÂM ĐIỀU KHIỂN
-void central_control_task(void *pvParameters)
+// task 2: central control
+void ControlSystemTask(void *pvTaskParameters)
 {
     while (1)
     {
-        if (xSemaphoreTake(xWakeSemaphore, portMAX_DELAY) == pdTRUE)
+        if (xSemaphoreTake(g_hWakeSemaphore, portMAX_DELAY) == pdTRUE)
         {
-            relay_off();
-            ESP_LOGW(TAG, "Mach thuc giac! Da khoa cung he thong danh lua de cho xac thuc...");
+            TurnRelayOff();
+            ESP_LOGW(s_pszTag, "Mach thuc giac! Da khoa cung he thong danh lua de cho xac thuc...");
 
-            xSemaphoreTake(xStateMutex, portMAX_DELAY);
-            g_system_state = STATE_VERIFYING;
-            xSemaphoreGive(xStateMutex);
+            xSemaphoreTake(g_hStateMutex, portMAX_DELAY);
+            s_eSystemState = STATE_VERIFYING;
+            xSemaphoreGive(g_hStateMutex);
 
-            ESP_LOGI(TAG, "Dang cho App Flutter ket noi xac thuc trong 15s...");
+            ESP_LOGI(s_pszTag, "Dang cho App Flutter ket noi xac thuc trong 15s...");
 
-            if (xSemaphoreTake(xAuthSemaphore, pdMS_TO_TICKS(15000)) == pdTRUE)
+            if (xSemaphoreTake(g_hAuthSemaphore, pdMS_TO_TICKS(15000)) == pdTRUE)
             {
-                ESP_LOGI(TAG, "Xac thuc thanh cong! Chao mung chu xe.");
-                relay_on();
+                ESP_LOGI(s_pszTag, "Xac thuc thanh cong! Chao mung chu xe.");
+                TurnRelayOn();
 
-                xSemaphoreTake(xStateMutex, portMAX_DELAY);
-                g_system_state = STATE_OWNER_CONNECTED;
-                xSemaphoreGive(xStateMutex);
+                xSemaphoreTake(g_hStateMutex, portMAX_DELAY);
+                s_eSystemState = STATE_OWNER_CONNECTED;
+                xSemaphoreGive(g_hStateMutex);
             }
             else
             {
-                ESP_LOGE(TAG, "CANH BAO: PAIRED THAT BAI! KICH HOAT BAO DONG.");
-                relay_off();
+                ESP_LOGE(s_pszTag, "CANH BAO: PAIRED THAT BAI! KICH HOAT BAO DONG.");
+                TurnRelayOff();
 
-                ESP_LOGW(TAG, "Dang hu coi canh bao trong 5 giay...");
-                buzzer_on();
+                ESP_LOGW(s_pszTag, "Dang hu coi canh bao trong 5 giay...");
+                TurnBuzzerOn();
                 vTaskDelay(pdMS_TO_TICKS(5000));
-                buzzer_off();
+                TurnBuzzerOff();
 
-                ESP_LOGE(TAG, "Da hu coi xong 5s. Chuyen sang STATE_ALARM va quay so khan cap...");
+                ESP_LOGE(s_pszTag, "Da hu coi xong 5s. Chuyen sang STATE_ALARM va quay so khan cap...");
 
-                xSemaphoreTake(xStateMutex, portMAX_DELAY);
-                g_system_state = STATE_ALARM;
-                xSemaphoreGive(xStateMutex);
+                xSemaphoreTake(g_hStateMutex, portMAX_DELAY);
+                s_eSystemState = STATE_ALARM;
+                xSemaphoreGive(g_hStateMutex);
 
-                xSemaphoreGive(xCallSemaphore);
+                xSemaphoreGive(g_hCallSemaphore);
             }
         }
     }
 }
 
-// TASK 3: QUẢN LÝ ĐẨY FIREBASE 
-void sim_gps_network_task(void *pvParameters)
+// task 3: push location data to Firebase
+void RunSimGpsNetworkTask(void *pvTaskParameters)
 {
-    char gps_payload[128];
-    uint8_t net_buf[64];
-    neo6m_gps_data_t gps_data = {0};
+    char szGpsPayload[128];
+    uint8_t au8NetworkBuffer[64];
+    neo6m_gps_data_t stGpsData = {0};
 
     while (1)
     {
-        xSemaphoreTake(xStateMutex, portMAX_DELAY);
-        system_state_t current_state = g_system_state;
-        xSemaphoreGive(xStateMutex);
+        xSemaphoreTake(g_hStateMutex, portMAX_DELAY);
+        system_state_t eCurrentState = s_eSystemState;
+        xSemaphoreGive(g_hStateMutex);
 
-        if (current_state == STATE_SLEEPING || current_state == STATE_VERIFYING)
+        if (eCurrentState == STATE_SLEEPING || eCurrentState == STATE_VERIFYING)
         {
             vTaskDelay(pdMS_TO_TICKS(500));
         }
-        else if (current_state == STATE_REMOTE_FINDING)
+        else if (eCurrentState == STATE_REMOTE_FINDING)
         {
-            neo6m_read_gps(&gps_data);
-            if (gps_data.valid)
+            ReadNeo6mGps(&stGpsData);
+            if (stGpsData.bValid)
             {
-                g_last_saved_lat = (double)gps_data.latitude;
-                g_last_saved_lng = (double)gps_data.longitude;
+                s_dbLastSavedLatitude = (double)stGpsData.flLatitude;
+                s_dbLastSavedLongitude = (double)stGpsData.flLongitude;
             }
 
-            double real_lat = gps_data.valid ? (double)gps_data.latitude : g_last_saved_lat;
-            double real_lng = gps_data.valid ? (double)gps_data.longitude : g_last_saved_lng;
+            double dbCurrentLatitude = stGpsData.bValid ? (double)stGpsData.flLatitude : s_dbLastSavedLatitude;
+            double dbCurrentLongitude = stGpsData.bValid ? (double)stGpsData.flLongitude : s_dbLastSavedLongitude;
 
-            xSemaphoreTake(xSimMutex, portMAX_DELAY);
+            xSemaphoreTake(g_hSimMutex, portMAX_DELAY);
 
             uart_flush_input(SIM_UART_NUM);
             uart_write_bytes(SIM_UART_NUM, "AT+NETOPEN?\r\n", 13);
-            memset(net_buf, 0, sizeof(net_buf));
-            int len = uart_read_bytes(SIM_UART_NUM, net_buf, sizeof(net_buf) - 1, pdMS_TO_TICKS(500));
+            memset(au8NetworkBuffer, 0, sizeof(au8NetworkBuffer));
+            int nBytesRead = uart_read_bytes(SIM_UART_NUM, au8NetworkBuffer, sizeof(au8NetworkBuffer) - 1, pdMS_TO_TICKS(500));
 
-            if (len <= 0 || strstr((char *)net_buf, "+NETOPEN: 1") == NULL)
+            if (nBytesRead <= 0 || strstr((char *)au8NetworkBuffer, "+NETOPEN: 1") == NULL)
             {
-                sim_send_cmd("AT+CGDCONT=1,\"IP\",\"v-internet\"", "OK", 1000);
-                sim_send_cmd("AT+NETOPEN", "OK", 2000);
+                SendSimCommand("AT+CGDCONT=1,\"IP\",\"v-internet\"", "OK", 1000);
+                SendSimCommand("AT+NETOPEN", "OK", 2000);
                 vTaskDelay(pdMS_TO_TICKS(1000));
             }
 
-            snprintf(gps_payload, sizeof(gps_payload),
+            snprintf(szGpsPayload, sizeof(szGpsPayload),
                      "{\"latitude\":%.6f,\"longitude\":%.6f,\"status\":\"PARKING_FIND\"}",
-                     real_lat, real_lng);
+                     dbCurrentLatitude, dbCurrentLongitude);
 
-            ESP_LOGI(TAG, "Push JSON lên Firebase: %s", gps_payload);
+            ESP_LOGI(s_pszTag, "Push JSON lên Firebase: %s", szGpsPayload);
 
-            sim_send_to_firebase(gps_payload);
-            xSemaphoreGive(xSimMutex);
+            SendSimDataToFirebase(szGpsPayload);
+            xSemaphoreGive(g_hSimMutex);
 
-            if (xFirebaseDoneSemaphore != NULL)
+            if (g_hFirebaseDoneSemaphore != NULL)
             {
-                xFirebaseDoneSemaphore = xSemaphoreCreateBinary();
-                xSemaphoreGive(xFirebaseDoneSemaphore);
+                g_hFirebaseDoneSemaphore = xSemaphoreCreateBinary();
+                xSemaphoreGive(g_hFirebaseDoneSemaphore);
             }
 
             vTaskDelay(pdMS_TO_TICKS(1000));
         }
-        else if (current_state == STATE_OWNER_CONNECTED)
+        else if (eCurrentState == STATE_OWNER_CONNECTED)
         {
-            neo6m_read_gps(&gps_data);
-            if (gps_data.valid)
+            ReadNeo6mGps(&stGpsData);
+            if (stGpsData.bValid)
             {
-                g_last_saved_lat = (double)gps_data.latitude;
-                g_last_saved_lng = (double)gps_data.longitude;
+                s_dbLastSavedLatitude = (double)stGpsData.flLatitude;
+                s_dbLastSavedLongitude = (double)stGpsData.flLongitude;
             }
 
-            double real_lat = gps_data.valid ? (double)gps_data.latitude : g_last_saved_lat;
-            double real_lng = gps_data.valid ? (double)gps_data.longitude : g_last_saved_lng;
+            double dbCurrentLatitude = stGpsData.bValid ? (double)stGpsData.flLatitude : s_dbLastSavedLatitude;
+            double dbCurrentLongitude = stGpsData.bValid ? (double)stGpsData.flLongitude : s_dbLastSavedLongitude;
 
-            xSemaphoreTake(xSimMutex, portMAX_DELAY);
+            xSemaphoreTake(g_hSimMutex, portMAX_DELAY);
 
             uart_flush_input(SIM_UART_NUM);
             uart_write_bytes(SIM_UART_NUM, "AT+NETOPEN?\r\n", 13);
-            memset(net_buf, 0, sizeof(net_buf));
-            int len = uart_read_bytes(SIM_UART_NUM, net_buf, sizeof(net_buf) - 1, pdMS_TO_TICKS(500));
+            memset(au8NetworkBuffer, 0, sizeof(au8NetworkBuffer));
+            int nBytesRead = uart_read_bytes(SIM_UART_NUM, au8NetworkBuffer, sizeof(au8NetworkBuffer) - 1, pdMS_TO_TICKS(500));
 
-            if (len <= 0 || strstr((char *)net_buf, "+NETOPEN: 1") == NULL)
+            if (nBytesRead <= 0 || strstr((char *)au8NetworkBuffer, "+NETOPEN: 1") == NULL)
             {
-                sim_send_cmd("AT+CGDCONT=1,\"IP\",\"v-internet\"", "OK", 1000);
-                sim_send_cmd("AT+NETOPEN", "OK", 2000);
+                SendSimCommand("AT+CGDCONT=1,\"IP\",\"v-internet\"", "OK", 1000);
+                SendSimCommand("AT+NETOPEN", "OK", 2000);
                 vTaskDelay(pdMS_TO_TICKS(1000));
             }
 
-            snprintf(gps_payload, sizeof(gps_payload),
+            snprintf(szGpsPayload, sizeof(szGpsPayload),
                      "{\"latitude\":%.6f,\"longitude\":%.6f,\"status\":\"OWNER_DRIVING\"}",
-                     real_lat, real_lng);
+                     dbCurrentLatitude, dbCurrentLongitude);
 
-            ESP_LOGI(TAG, "Push JSON: %s", gps_payload);
+            ESP_LOGI(s_pszTag, "Push JSON: %s", szGpsPayload);
 
-            sim_send_to_firebase(gps_payload);
-            xSemaphoreGive(xSimMutex);
+            SendSimDataToFirebase(szGpsPayload);
+            xSemaphoreGive(g_hSimMutex);
 
             vTaskDelay(pdMS_TO_TICKS(5000));
         }
-        else if (current_state == STATE_ALARM)
+        else if (eCurrentState == STATE_ALARM)
         {
-            xSemaphoreTake(xSimMutex, portMAX_DELAY);
+            xSemaphoreTake(g_hSimMutex, portMAX_DELAY);
 
-            if (xSemaphoreTake(xCallSemaphore, 0) == pdTRUE)
+            if (xSemaphoreTake(g_hCallSemaphore, 0) == pdTRUE)
             {
-                ESP_LOGE(TAG, "GỌI ĐIỆN BÁO ĐỘNG BẢO VỆ XE CHO CHỦ XE (%s)!", g_owner_phone);
-                sim_make_call(g_owner_phone);
+                ESP_LOGE(s_pszTag, "GỌI ĐIỆN BÁO ĐỘNG BẢO VỆ XE CHO CHỦ XE (%s)!", s_szOwnerPhone);
+                MakeSimCall(s_szOwnerPhone);
 
                 vTaskDelay(pdMS_TO_TICKS(6000));
 
-                ESP_LOGI(TAG, "[TRỘM] Dập cuộc gọi thoại (ATH)...");
-                sim_hang_up();
+                ESP_LOGI(s_pszTag, "[TRỘM] Dập cuộc gọi thoại (ATH)...");
+                HangUpSimCall();
                 vTaskDelay(pdMS_TO_TICKS(2000));
             }
 
             uart_flush_input(SIM_UART_NUM);
             uart_write_bytes(SIM_UART_NUM, "AT+NETOPEN?\r\n", 13);
-            memset(net_buf, 0, sizeof(net_buf));
-            int len = uart_read_bytes(SIM_UART_NUM, net_buf, sizeof(net_buf) - 1, pdMS_TO_TICKS(500));
+            memset(au8NetworkBuffer, 0, sizeof(au8NetworkBuffer));
+            int nBytesRead = uart_read_bytes(SIM_UART_NUM, au8NetworkBuffer, sizeof(au8NetworkBuffer) - 1, pdMS_TO_TICKS(500));
 
-            if (len <= 0 || strstr((char *)net_buf, "+NETOPEN: 1") == NULL)
+            if (nBytesRead <= 0 || strstr((char *)au8NetworkBuffer, "+NETOPEN: 1") == NULL)
             {
-                sim_send_cmd("AT+CGDCONT=1,\"IP\",\"v-internet\"", "OK", 1000);
-                sim_send_cmd("AT+NETOPEN", "OK", 2000);
+                SendSimCommand("AT+CGDCONT=1,\"IP\",\"v-internet\"", "OK", 1000);
+                SendSimCommand("AT+NETOPEN", "OK", 2000);
                 vTaskDelay(pdMS_TO_TICKS(1000));
             }
 
-            neo6m_read_gps(&gps_data);
-            if (gps_data.valid)
+            ReadNeo6mGps(&stGpsData);
+            if (stGpsData.bValid)
             {
-                g_last_saved_lat = (double)gps_data.latitude;
-                g_last_saved_lng = (double)gps_data.longitude;
+                s_dbLastSavedLatitude = (double)stGpsData.flLatitude;
+                s_dbLastSavedLongitude = (double)stGpsData.flLongitude;
             }
 
-            double real_lat = gps_data.valid ? (double)gps_data.latitude : g_last_saved_lat;
-            double real_lng = gps_data.valid ? (double)gps_data.longitude : g_last_saved_lng;
+            double dbCurrentLatitude = stGpsData.bValid ? (double)stGpsData.flLatitude : s_dbLastSavedLatitude;
+            double dbCurrentLongitude = stGpsData.bValid ? (double)stGpsData.flLongitude : s_dbLastSavedLongitude;
 
-            snprintf(gps_payload, sizeof(gps_payload),
+            snprintf(szGpsPayload, sizeof(szGpsPayload),
                      "{\"latitude\":%.6f,\"longitude\":%.6f,\"status\":\"THEFT_ALARM\"}",
-                     real_lat, real_lng);
+                     dbCurrentLatitude, dbCurrentLongitude);
 
-            ESP_LOGE(TAG, "Push JSON: %s", gps_payload);
+            ESP_LOGE(s_pszTag, "Push JSON: %s", szGpsPayload);
 
-            sim_send_to_firebase(gps_payload);
-            xSemaphoreGive(xSimMutex);
+            SendSimDataToFirebase(szGpsPayload);
+            xSemaphoreGive(g_hSimMutex);
 
             vTaskDelay(pdMS_TO_TICKS(3000));
         }
     }
 }
 
-// TASK 4: QUẢN LÝ PHÁT BLE
-void ble_auth_task(void *pvParameters)
+// task 4: manage BLE advertising
+void AuthenticateBleTask(void *pvTaskParameters)
 {
-    system_state_t last_state = STATE_SLEEPING;
+    system_state_t eLastState = STATE_SLEEPING;
 
     while (1)
     {
-        xSemaphoreTake(xStateMutex, portMAX_DELAY);
-        system_state_t current_state = g_system_state;
-        xSemaphoreGive(xStateMutex);
+        xSemaphoreTake(g_hStateMutex, portMAX_DELAY);
+        system_state_t eCurrentState = s_eSystemState;
+        xSemaphoreGive(g_hStateMutex);
 
-        if (current_state == STATE_VERIFYING)
+        if (eCurrentState == STATE_VERIFYING)
         {
-            if (last_state != STATE_VERIFYING)
+            if (eLastState != STATE_VERIFYING)
             {
-                ble_driver_start_advertising();
-                ESP_LOGI(TAG, "Anten BLE đang phát quảng bá tìm điện thoại...");
+                StartBleAdvertising();
+                ESP_LOGI(s_pszTag, "Anten BLE đang phát quảng bá tìm điện thoại...");
             }
         }
 
-        last_state = current_state;
+        eLastState = eCurrentState;
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }

@@ -10,10 +10,10 @@
 #define RELAY_ON_LEVEL    1  
 #define RELAY_OFF_LEVEL   0  
 
-// --- CÁC HÀM CÔNG KHAI ---
-void relay_init(void);
-void relay_on(void);
-void relay_off(void);
-void relay_toggle(void);
+// public functions
+void InitializeRelay(void);
+void TurnRelayOn(void);
+void TurnRelayOff(void);
+void ToggleRelay(void);
 
 #endif /* RELAY_H_ */

@@ -3,37 +3,37 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 
-static const char *TAG = "BUZZER_DRIVER";
+static const char *s_pszTag = "BUZZER_DRIVER";
 
-// Khởi tạo chân GPIO 
-void buzzer_init(void) {
-    gpio_config_t io_conf = {
+// initialize the GPIO pin
+void InitializeBuzzer(void) {
+    gpio_config_t stIoConfig = {
         .pin_bit_mask = (1ULL << BUZZER_PIN),
-        .mode = GPIO_MODE_OUTPUT,            // Chế độ xuất tín hiệu
+        .mode = GPIO_MODE_OUTPUT,            // configure as an output
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_ENABLE, 
         .intr_type = GPIO_INTR_DISABLE
     };
-    gpio_config(&io_conf);
+    gpio_config(&stIoConfig);
     
-    // Trạng thái ban đầu: Tắt còi
+    // start with the buzzer off
     gpio_set_level(BUZZER_PIN, 0);
-    ESP_LOGI(TAG, "Khoi tao GPIO %d cho coi 5V thanh cong.", BUZZER_PIN);
+    ESP_LOGI(s_pszTag, "Khoi tao GPIO %d cho coi 5V thanh cong.", BUZZER_PIN);
 }
 
-// Hàm bật còi (Xuất mức 1)
-void buzzer_on(void) {
+// turn the buzzer on
+void TurnBuzzerOn(void) {
     gpio_set_level(BUZZER_PIN, 1);
 }
 
-// Hàm tắt còi (Xuất mức 0)
-void buzzer_off(void) {
+// turn the buzzer off
+void TurnBuzzerOff(void) {
     gpio_set_level(BUZZER_PIN, 0);
 }
 
 
-void buzzer_beep(uint32_t duration_ms) {
-    buzzer_on();
-    vTaskDelay(pdMS_TO_TICKS(duration_ms));
-    buzzer_off();
+void BeepBuzzer(uint32_t u32DurationMs) {
+    TurnBuzzerOn();
+    vTaskDelay(pdMS_TO_TICKS(u32DurationMs));
+    TurnBuzzerOff();
 }

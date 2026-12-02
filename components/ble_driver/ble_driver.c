@@ -4,144 +4,149 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-// Các thư viện lõi của NimBLE BLE Stack
+// NimBLE core libraries
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 
-static const char *TAG = "BLE_DRIVER";
-static uint8_t ble_addr_type;
+static const char *s_pszTag = "BLE_DRIVER";
+static uint8_t s_u8BleAddressType;
 
-// Cờ báo trạng thái xác thực chủ xe toàn cục
-static bool g_is_paired_successfully = false;
+// global owner authentication state
+static bool s_bIsPairedSuccessfully = false;
 
-// Khai báo trước các hàm nội bộ (Forward Declaration)
-static void ble_app_advertise(void);
-static void ble_app_on_sync(void);
-static void ble_host_task(void *param);
-static int ble_gap_event(struct ble_gap_event *event, void *arg);
-static int ble_custom_gatt_handler(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg);
+// forward declarations
+static void AdvertiseBleApplication(void);
+static void SynchronizeBleApplication(void);
+static void RunBleHostTask(void *pvParam);
+static int HandleBleGapEvent(struct ble_gap_event *pEvent, void *pvArg);
+static int HandleBleGattAccess(uint16_t u16ConnectionHandle, uint16_t u16AttributeHandle, struct ble_gatt_access_ctxt *pAccessContext, void *pvArg);
 
-// --- ĐỊNH NGHĨA HỆ THỐNG GATT SERVICE BẢO MẬT ---
-#define CUSTOM_SERVICE_UUID         0x78, 0x56, 0x34, 0x12, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12
-#define CUSTOM_CHARACTERISTIC_UUID  0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF
+// secure GATT service definition
+#define CUSTOM_SERVICE_UUID 0x78, 0x56, 0x34, 0x12, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12
+#define CUSTOM_CHARACTERISTIC_UUID 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF
 
-static const struct ble_gatt_svc_def ble_custom_services[] = {
+static const struct ble_gatt_svc_def s_astBleCustomServices[] = {
+    {.type = BLE_GATT_SVC_TYPE_PRIMARY,
+     .uuid = BLE_UUID128_DECLARE(CUSTOM_SERVICE_UUID),
+     .characteristics = (struct ble_gatt_chr_def[]){
+         {
+             .uuid = BLE_UUID128_DECLARE(CUSTOM_CHARACTERISTIC_UUID),
+             .access_cb = HandleBleGattAccess,
+             .flags = BLE_GATT_CHR_F_WRITE,
+         },
+         {0}}},
+    {0}};
+
+// configure BLE advertising data
+static void AdvertiseBleApplication(void)
+{
+    struct ble_hs_adv_fields stAdvFields;
+    int nResult;
+
+    memset(&stAdvFields, 0, sizeof(stAdvFields));
+
+    // 1. set public advertising flags
+    stAdvFields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+
+    // 2. add the custom 128-bit UUID to the advertising packet
+    ble_uuid128_t stUuid = BLE_UUID128_INIT(CUSTOM_SERVICE_UUID);
+    stAdvFields.uuids128 = &stUuid;
+    stAdvFields.num_uuids128 = 1;
+    stAdvFields.uuids128_is_complete = 1;
+
+    nResult = ble_gap_adv_set_fields(&stAdvFields);
+    if (nResult != 0)
     {
-        .type = BLE_GATT_SVC_TYPE_PRIMARY,
-       .uuid = BLE_UUID128_DECLARE(CUSTOM_SERVICE_UUID),
-        .characteristics = (struct ble_gatt_chr_def[]) {
-            {
-                .uuid = BLE_UUID128_DECLARE(CUSTOM_CHARACTERISTIC_UUID),
-                .access_cb = ble_custom_gatt_handler,
-                .flags = BLE_GATT_CHR_F_WRITE, 
-            },
-            {0} 
-        }
-    },
-    {0} 
-};
-
-// Hàm cấu hình cấu trúc dữ liệu phát quảng bá BLE
-static void ble_app_advertise(void) {
-    struct ble_hs_adv_fields fields;
-    int rc;
-
-    memset(&fields, 0, sizeof(fields));
-
-    // 1. Cấu hình Flags quảng bá công khai
-    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-
-    // 2. Chèn Custom 128-bit UUID vào gói tin quảng bá quảng cáo
-    ble_uuid128_t uuid = BLE_UUID128_INIT(CUSTOM_SERVICE_UUID);
-    fields.uuids128 = &uuid;
-    fields.num_uuids128 = 1;
-    fields.uuids128_is_complete = 1;
-
-    rc = ble_gap_adv_set_fields(&fields);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "Loi cau hinh goi tin Adv; rc=%d", rc);
+        ESP_LOGE(s_pszTag, "Loi cau hinh goi tin Adv; rc=%d", nResult);
         return;
     }
 
-    // 3. Cấu hình gói phản hồi quét (Scan Response) để gửi Tên thiết bị xe máy
-    struct ble_hs_adv_fields rsp_fields;
-    memset(&rsp_fields, 0, sizeof(rsp_fields));
-    
-    const char *device_name = "Vario-Smartkey"; 
-    rsp_fields.name = (uint8_t *)device_name;
-    rsp_fields.name_len = strlen(device_name);
-    rsp_fields.name_is_complete = 1;
+    // 3. set the scan response name
+    struct ble_hs_adv_fields stResponseFields;
+    memset(&stResponseFields, 0, sizeof(stResponseFields));
 
-    rc = ble_gap_adv_rsp_set_fields(&rsp_fields);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "Loi cau hinh goi tin Scan Response; rc=%d", rc);
+    const char *pszDeviceName = "Vario-Smartkey";
+    stResponseFields.name = (uint8_t *)pszDeviceName;
+    stResponseFields.name_len = strlen(pszDeviceName);
+    stResponseFields.name_is_complete = 1;
+
+    nResult = ble_gap_adv_rsp_set_fields(&stResponseFields);
+    if (nResult != 0)
+    {
+        ESP_LOGE(s_pszTag, "Loi cau hinh goi tin Scan Response; rc=%d", nResult);
         return;
     }
 
-    // 4. Định nghĩa tham số phát quảng bá và cài đặt hàm bắt sự kiện GAP Event
-    struct ble_gap_adv_params adv_params;
-    memset(&adv_params, 0, sizeof(adv_params));
-    adv_params.conn_mode = BLE_GAP_CONN_MODE_UND; 
-    adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN; 
+    // 4. configure advertising parameters and GAP event handling
+    struct ble_gap_adv_params stAdvParams;
+    memset(&stAdvParams, 0, sizeof(stAdvParams));
+    stAdvParams.conn_mode = BLE_GAP_CONN_MODE_UND;
+    stAdvParams.disc_mode = BLE_GAP_DISC_MODE_GEN;
 
-    rc = ble_gap_adv_start(ble_addr_type, NULL, BLE_HS_FOREVER, &adv_params, ble_gap_event, NULL);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "Loi bat dau phat BLE; rc=%d", rc);
+    nResult = ble_gap_adv_start(s_u8BleAddressType, NULL, BLE_HS_FOREVER, &stAdvParams, HandleBleGapEvent, NULL);
+    if (nResult != 0)
+    {
+        ESP_LOGE(s_pszTag, "Loi bat dau phat BLE; rc=%d", nResult);
         return;
     }
-    ESP_LOGI(TAG, "BLE dang phat UUID va ten: %s thanh cong!", device_name);
+    ESP_LOGI(s_pszTag, "BLE dang phat UUID va ten: %s thanh cong!", pszDeviceName);
 }
 
-// Hàm Callback xử lý các sự kiện kết nối của Bluetooth (GAP)
-static int ble_gap_event(struct ble_gap_event *event, void *arg) {
-    switch (event->type) {
-        case BLE_GAP_EVENT_CONNECT:
-            ESP_LOGI(TAG, "⚡ Co thiet bi ket noi vao mang! Cho chuoi key tu App Flutter...");
-            break;
+// handle Bluetooth GAP events
+static int HandleBleGapEvent(struct ble_gap_event *pEvent, void *pvArg)
+{
+    switch (pEvent->type)
+    {
+    case BLE_GAP_EVENT_CONNECT:
+        ESP_LOGI(s_pszTag, "⚡ Co thiet bi ket noi vao mang! Cho chuoi key tu App Flutter...");
+        break;
 
-        case BLE_GAP_EVENT_DISCONNECT:
-            ESP_LOGW(TAG, "❌ Thiet bi da ngat ket noi BLE.");
-            g_is_paired_successfully = false; 
-            break;
-            
-        case BLE_GAP_EVENT_ADV_COMPLETE:
-            ESP_LOGI(TAG, "Chu ky phat quang ba ket thuc.");
-            break;
+    case BLE_GAP_EVENT_DISCONNECT:
+        ESP_LOGW(s_pszTag, "❌ Thiet bi da ngat ket noi BLE.");
+        s_bIsPairedSuccessfully = false;
+        break;
+
+    case BLE_GAP_EVENT_ADV_COMPLETE:
+        ESP_LOGI(s_pszTag, "Chu ky phat quang ba ket thuc.");
+        break;
     }
     return 0;
 }
 
-// KÊNH BẢO MẬT: Hàm xử lý chính xác khi App Flutter ghi dữ liệu Key xuống ESP32-C3
-static int ble_custom_gatt_handler(uint16_t conn_handle, uint16_t attr_handle, struct ble_gatt_access_ctxt *ctxt, void *arg) {
-    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
-        char received_key[32] = {0};
-        uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+// process the security key written by the Flutter app
+static int HandleBleGattAccess(uint16_t u16ConnectionHandle, uint16_t u16AttributeHandle, struct ble_gatt_access_ctxt *pAccessContext, void *pvArg)
+{
+    if (pAccessContext->op == BLE_GATT_ACCESS_OP_WRITE_CHR)
+    {
+        char szReceivedKey[32] = {0};
+        uint16_t u16BytesReceived = OS_MBUF_PKTLEN(pAccessContext->om);
 
-        if (len < sizeof(received_key) - 1) {
-            ble_hs_mbuf_to_flat(ctxt->om, received_key, len, NULL);
-            received_key[len] = '\0';
-            
-            ESP_LOGI(TAG, "Nhan duoc mat ma tu App: %s", received_key);
+        if (u16BytesReceived < sizeof(szReceivedKey) - 1)
+        {
+            ble_hs_mbuf_to_flat(pAccessContext->om, szReceivedKey, u16BytesReceived, NULL);
+            szReceivedKey[u16BytesReceived] = '\0';
 
-            // 🔥 ĐÃ SỬA: Đồng bộ so sánh chuẩn xác biến received_key
-            if (strcmp(received_key, "ThuanAn_Vario_2026") == 0) 
+            ESP_LOGI(s_pszTag, "Nhan duoc mat ma tu App: %s", szReceivedKey);
+
+            // compare the received key
+            if (strcmp(szReceivedKey, "ThuanAn_Vario_2026") == 0)
             {
-                ESP_LOGI(TAG, "==> CHÍNH XÁC: DA XAC THUC CHU XE THANH CONG!");
-                g_is_paired_successfully = true;
+                ESP_LOGI(s_pszTag, "==> CHÍNH XÁC: DA XAC THUC CHU XE THANH CONG!");
+                s_bIsPairedSuccessfully = true;
 
-                // 🔥 KÍCH HOẠT HÀM CẦU NỐI ĐỂ NHẢ RELAY MỞ KHÓA XE TRONG VÀI PHẦN TRIỆU GIÂY
-                void main_system_auth_success(void); 
-                main_system_auth_success();          
-                
+                // trigger the relay bridge to unlock the vehicle briefly
+                void NotifyMainSystemAuthSuccess(void);
+                NotifyMainSystemAuthSuccess();
+
                 return 0;
-            } 
-            else 
+            }
+            else
             {
-                g_is_paired_successfully = false;
-                ESP_LOGE(TAG, "==> CANH BAO: SAI MAT MA BAO MAT!");
+                s_bIsPairedSuccessfully = false;
+                ESP_LOGE(s_pszTag, "==> CANH BAO: SAI MAT MA BAO MAT!");
                 return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
             }
         }
@@ -150,52 +155,60 @@ static int ble_custom_gatt_handler(uint16_t conn_handle, uint16_t attr_handle, s
     return BLE_ATT_ERR_REQ_NOT_SUPPORTED;
 }
 
-// Callback xử lý khi NimBLE Host đồng bộ thành công với Controller hệ thống
-static void ble_app_on_sync(void) {
-    ble_hs_id_infer_auto(0, &ble_addr_type);
-    ESP_LOGI(TAG, "NimBLE Stack da dong bo hoa san sang nhan lenh phat.");
+// handle successful NimBLE host synchronization
+static void SynchronizeBleApplication(void)
+{
+    ble_hs_id_infer_auto(0, &s_u8BleAddressType);
+    ESP_LOGI(s_pszTag, "NimBLE Stack da dong bo hoa san sang nhan lenh phat.");
 }
 
-// Task FreeRTOS chạy nền duy trì luồng xử lý giao thức BLE
-static void ble_host_task(void *param) {
-    ESP_LOGI(TAG, "BLE Host Task dang chay...");
-    nimble_port_run(); 
+// FreeRTOS task that runs the BLE host
+static void RunBleHostTask(void *pvParam)
+{
+    ESP_LOGI(s_pszTag, "BLE Host Task dang chay...");
+    nimble_port_run();
     nimble_port_freertos_deinit();
 }
 
-// --- TRIỂN KHAI CÁC HÀM CÔNG KHAI ---
+// public function implementations
 
-void ble_driver_init(void) {
+void InitializeBleDriver(void)
+{
     ESP_ERROR_CHECK(nimble_port_init());
 
     ble_svc_gap_device_name_set("Vario-Smartkey");
 
     ble_svc_gatt_init();
-    int rc = ble_gatts_count_cfg(ble_custom_services);
-    if (rc == 0) {
-        rc = ble_gatts_add_svcs(ble_custom_services);
+    int nResult = ble_gatts_count_cfg(s_astBleCustomServices);
+    if (nResult == 0)
+    {
+        nResult = ble_gatts_add_svcs(s_astBleCustomServices);
     }
-    if (rc != 0) {
-        ESP_LOGE(TAG, "Loi dang ky GATT Service; rc=%d", rc);
+    if (nResult != 0)
+    {
+        ESP_LOGE(s_pszTag, "Loi dang ky GATT Service; rc=%d", nResult);
         return;
     }
 
-    ble_hs_cfg.sync_cb = ble_app_on_sync;
-    nimble_port_freertos_init(ble_host_task);
+    ble_hs_cfg.sync_cb = SynchronizeBleApplication;
+    nimble_port_freertos_init(RunBleHostTask);
 }
 
-void ble_driver_start_advertising(void) {
-    g_is_paired_successfully = false; 
-    ESP_LOGI(TAG, "Kich hoat lenh phat quang ba tu Luong Dieu Khien...");
-    ble_hs_id_infer_auto(0, &ble_addr_type); 
-    ble_app_advertise();
+void StartBleAdvertising(void)
+{
+    s_bIsPairedSuccessfully = false;
+    ESP_LOGI(s_pszTag, "Kich hoat lenh phat quang ba tu Luong Dieu Khien...");
+    ble_hs_id_infer_auto(0, &s_u8BleAddressType);
+    AdvertiseBleApplication();
 }
 
-void ble_driver_stop_advertising(void) {
+void StopBleAdvertising(void)
+{
     ble_gap_adv_stop();
-    ESP_LOGW(TAG, "Da chu dong dung phat quang ba BLE de chuan bi di ngu an toan.");
+    ESP_LOGW(s_pszTag, "Da chu dong dung phat quang ba BLE de chuan bi di ngu an toan.");
 }
 
-bool ble_is_app_paired_successfully(void) {
-    return g_is_paired_successfully;
+bool IsAppPairedSuccessfully(void)
+{
+    return s_bIsPairedSuccessfully;
 }

@@ -4,7 +4,7 @@ const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 
 initializeApp();
 
-// Cấu hình rõ instance Database nằm ở server asia-southeast1
+// use the database instance in asia-southeast1
 exports.saveLocationHistory = onValueWritten(
     {
         ref: "/vehicle",

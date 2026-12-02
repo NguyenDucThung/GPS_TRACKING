@@ -8,46 +8,46 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-static const char *TAG = "NEO6M_DRIVER";
-static uart_port_t g_uart_num = CONFIG_NEO6M_UART_PORT;
-static char line_buffer[128];
+static const char *s_pszTag = "NEO6M_DRIVER";
+static uart_port_t s_eUartPort = CONFIG_NEO6M_UART_PORT;
+static char s_szLineBuffer[128];
 
-static float nmea_to_decimal(const char *raw, const char *dir)
+static float ConvertNmeaToDecimal(const char *pszRawCoordinate, const char *pszDirection)
 {
-    if (!raw || strlen(raw) == 0)
+    if (!pszRawCoordinate || strlen(pszRawCoordinate) == 0)
         return 0.0f;
 
-    float raw_val = atof(raw);
-    int degrees = (int)(raw_val / 100);
-    float minutes = raw_val - (degrees * 100);
-    float decimal = degrees + (minutes / 60.0f);
+    float flRawValue = atof(pszRawCoordinate);
+    int nDegrees = (int)(flRawValue / 100);
+    float flMinutes = flRawValue - (nDegrees * 100);
+    float flDecimal = nDegrees + (flMinutes / 60.0f);
 
-    if (dir && (dir[0] == 'S' || dir[0] == 'W'))
+    if (pszDirection && (pszDirection[0] == 'S' || pszDirection[0] == 'W'))
     {
-        decimal = -decimal;
+        flDecimal = -flDecimal;
     }
-    return decimal;
+    return flDecimal;
 }
 
-static bool parse_gga_line(char *line, neo6m_gps_data_t *out_data)
+static bool ParseGgaLine(char *pszLine, neo6m_gps_data_t *pGpsData)
 {
-    if (strstr(line, "$GPGGA") == NULL && strstr(line, "$GNGGA") == NULL)
+    if (strstr(pszLine, "$GPGGA") == NULL && strstr(pszLine, "$GNGGA") == NULL)
     {
         return false;
     }
 
-    char *tokens[15];
-    int token_count = 0;
-    char *ptr = line;
+    char *apszTokens[15];
+    int nTokenCount = 0;
+    char *pszCursor = pszLine;
 
-    while (ptr && token_count < 15)
+    while (pszCursor && nTokenCount < 15)
     {
-        tokens[token_count++] = ptr;
-        char *comma = strchr(ptr, ',');
-        if (comma)
+        apszTokens[nTokenCount++] = pszCursor;
+        char *pszComma = strchr(pszCursor, ',');
+        if (pszComma)
         {
-            *comma = '\0';
-            ptr = comma + 1;
+            *pszComma = '\0';
+            pszCursor = pszComma + 1;
         }
         else
         {
@@ -55,32 +55,32 @@ static bool parse_gga_line(char *line, neo6m_gps_data_t *out_data)
         }
     }
 
-    if (token_count < 10)
+    if (nTokenCount < 10)
         return false;
 
-    int fix_quality = atoi(tokens[6]);
-    out_data->satellites = atoi(tokens[7]);
+    int nFixQuality = atoi(apszTokens[6]);
+    pGpsData->nSatellites = atoi(apszTokens[7]);
 
-    if (fix_quality == 0)
+    if (nFixQuality == 0)
     {
-        out_data->valid = false;
+        pGpsData->bValid = false;
         return false;
     }
 
-    out_data->latitude = nmea_to_decimal(tokens[2], tokens[3]);
-    out_data->longitude = nmea_to_decimal(tokens[4], tokens[5]);
-    out_data->altitude = atof(tokens[9]);
-    out_data->valid = true;
+    pGpsData->flLatitude = ConvertNmeaToDecimal(apszTokens[2], apszTokens[3]);
+    pGpsData->flLongitude = ConvertNmeaToDecimal(apszTokens[4], apszTokens[5]);
+    pGpsData->flAltitude = atof(apszTokens[9]);
+    pGpsData->bValid = true;
 
     return true;
 }
 
-esp_err_t neo6m_init(uart_port_t uart_num, int tx_pin, int rx_pin, int baud_rate)
+esp_err_t InitializeNeo6m(uart_port_t eUartPort, int nTxPin, int nRxPin, int nBaudRate)
 {
-    g_uart_num = uart_num;
+    s_eUartPort = eUartPort;
 
-    uart_config_t uart_config = {
-        .baud_rate = baud_rate,
+    uart_config_t stUartConfig = {
+        .baud_rate = nBaudRate,
         .data_bits = UART_DATA_8_BITS,
         .parity = UART_PARITY_DISABLE,
         .stop_bits = UART_STOP_BITS_1,
@@ -88,58 +88,58 @@ esp_err_t neo6m_init(uart_port_t uart_num, int tx_pin, int rx_pin, int baud_rate
         .source_clk = UART_SCLK_DEFAULT,
     };
 
-    ESP_ERROR_CHECK(uart_param_config(g_uart_num, &uart_config));
-    ESP_ERROR_CHECK(uart_set_pin(g_uart_num, tx_pin, rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    ESP_ERROR_CHECK(uart_param_config(s_eUartPort, &stUartConfig));
+    ESP_ERROR_CHECK(uart_set_pin(s_eUartPort, nTxPin, nRxPin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 
-    esp_err_t err = uart_driver_install(g_uart_num, NEO6M_BUF_SIZE * 2, 0, 0, NULL, 0);
-    if (err == ESP_OK)
+    esp_err_t eResult = uart_driver_install(s_eUartPort, NEO6M_BUF_SIZE * 2, 0, 0, NULL, 0);
+    if (eResult == ESP_OK)
     {
-        ESP_LOGI(TAG, "Init NEO-6M UART%d (TX:%d, RX:%d, Baud:%d) -> READY 24/24", g_uart_num, tx_pin, rx_pin, baud_rate);
+        ESP_LOGI(s_pszTag, "Init NEO-6M UART%d (TX:%d, RX:%d, Baud:%d) -> READY 24/24", s_eUartPort, nTxPin, nRxPin, nBaudRate);
     }
-    return err;
+    return eResult;
 }
 
-esp_err_t neo6m_init_default(void)
+esp_err_t InitializeNeo6mDefault(void)
 {
-    return neo6m_init(CONFIG_NEO6M_UART_PORT, CONFIG_NEO6M_TX_PIN, CONFIG_NEO6M_RX_PIN, CONFIG_NEO6M_BAUDRATE);
+    return InitializeNeo6m(CONFIG_NEO6M_UART_PORT, CONFIG_NEO6M_TX_PIN, CONFIG_NEO6M_RX_PIN, CONFIG_NEO6M_BAUDRATE);
 }
 
-// Hàm đọc tọa độ GPS trực tiếp từ UART
-bool neo6m_read_gps(neo6m_gps_data_t *out_data)
+// read GPS coordinates directly from UART
+bool ReadNeo6mGps(neo6m_gps_data_t *pGpsData)
 {
-    int line_idx = 0;
-    TickType_t start_tick = xTaskGetTickCount();
+    int iLineIndex = 0;
+    TickType_t tickStart = xTaskGetTickCount();
     
-    // Quét UART trong tối đa 1 giây để bốc dòng GPGGA
-    while ((xTaskGetTickCount() - start_tick) < pdMS_TO_TICKS(1000))
+    // scan UART for up to one second for a GPGGA sentence
+    while ((xTaskGetTickCount() - tickStart) < pdMS_TO_TICKS(1000))
     {
-        uint8_t ch;
-        if (uart_read_bytes(g_uart_num, &ch, 1, pdMS_TO_TICKS(10)) > 0)
+        uint8_t u8Character;
+        if (uart_read_bytes(s_eUartPort, &u8Character, 1, pdMS_TO_TICKS(10)) > 0)
         {
-            if (ch == '\n' || ch == '\r')
+            if (u8Character == '\n' || u8Character == '\r')
             {
-                if (line_idx > 0)
+                if (iLineIndex > 0)
                 {
-                    line_buffer[line_idx] = '\0';
-                    if (parse_gga_line(line_buffer, out_data))
+                    s_szLineBuffer[iLineIndex] = '\0';
+                    if (ParseGgaLine(s_szLineBuffer, pGpsData))
                     {
-                        if (out_data->valid)
+                        if (pGpsData->bValid)
                         {
                             return true;
                         }
                     }
-                    line_idx = 0;
+                    iLineIndex = 0;
                 }
             }
             else
             {
-                if (line_idx < sizeof(line_buffer) - 1)
+                if (iLineIndex < sizeof(s_szLineBuffer) - 1)
                 {
-                    line_buffer[line_idx++] = (char)ch;
+                    s_szLineBuffer[iLineIndex++] = (char)u8Character;
                 }
                 else
                 {
-                    line_idx = 0;
+                    iLineIndex = 0;
                 }
             }
         }

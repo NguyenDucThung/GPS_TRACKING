@@ -12,16 +12,16 @@
 #define NEO6M_BUF_SIZE           256
 
 typedef struct {
-    float latitude;
-    float longitude;
-    float altitude;
-    int satellites;
-    bool valid;
+    float flLatitude;
+    float flLongitude;
+    float flAltitude;
+    int nSatellites;
+    bool bValid;
 } neo6m_gps_data_t;
 
-// Khai báo các hàm Driver
-esp_err_t neo6m_init(uart_port_t uart_num, int tx_pin, int rx_pin, int baud_rate);
-esp_err_t neo6m_init_default(void);
-bool neo6m_read_gps(neo6m_gps_data_t *out_data);
+// driver function declarations
+esp_err_t InitializeNeo6m(uart_port_t eUartPort, int nTxPin, int nRxPin, int nBaudRate);
+esp_err_t InitializeNeo6mDefault(void);
+bool ReadNeo6mGps(neo6m_gps_data_t *pGpsData);
 
 #endif
